@@ -1,0 +1,623 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ECHO — you can only see what you hear</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #020306; overflow: hidden; }
+  canvas { display: block; margin: 0 auto; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// Canvas
+// ---------------------------------------------------------------------------
+const W = 960, H = 640;
+const cv = document.getElementById("c");
+const ctx = cv.getContext("2d");
+function fit() {
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  cv.style.width = W * s + "px";
+  cv.style.height = H * s + "px";
+  cv.style.marginTop = Math.max(0, (innerHeight - H * s) / 2) + "px";
+  const d = Math.min(2, devicePixelRatio || 1);
+  cv.width = W * d; cv.height = H * d;
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+}
+addEventListener("resize", fit);
+fit();
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const randi = (n) => (Math.random() * n) | 0;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+// ---------------------------------------------------------------------------
+// Audio — chirps out, echoes back (pitch tells you what you found)
+// ---------------------------------------------------------------------------
+let audio = null, muted = false;
+function tone(f0, f1, dur, vol = 0.05, type = "sine", delay = 0) {
+  if (!audio || muted) return;
+  const t = audio.currentTime + delay;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(f0, t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(30, f1), t + dur);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(audio.destination);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+const keys = new Set();
+addEventListener("keydown", (e) => {
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " "].includes(e.key)) e.preventDefault();
+  if (!audio) { try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch { /* none */ } }
+  if (!keys.has(e.key)) onPress(e.key);
+  keys.add(e.key);
+});
+addEventListener("keyup", (e) => keys.delete(e.key));
+addEventListener("blur", () => keys.clear());
+const down = (...ks) => ks.some((k) => keys.has(k));
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+const PULSE_SPEED = 430;      // px/s
+const PULSE_RANGE = 430;      // px
+const LIT_FADE = 2.1;         // seconds for a revealed wall to go dark
+const HEAR_RANGE = 420;       // owls hear chirps this far away
+const PLAYER_R = 8;
+const SAMPLE = 7;             // px between wall sample points
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+let S = { phase: "title", t: 0 };
+let L = null;                  // current level
+let best = Number(localStorage.getItem("echo_best") || 0);
+
+function newRun() {
+  S = { phase: "play", t: 0, level: 0, lives: 3, moths: 0, chirps: 0, runTime: 0, msg: "", msgT: 0 };
+  nextLevel();
+}
+
+function say(msg, t = 2.4) { S.msg = msg; S.msgT = t; }
+
+// ---------------------------------------------------------------------------
+// Maze
+// ---------------------------------------------------------------------------
+function buildMaze(cols, rows) {
+  const cells = [];
+  for (let c = 0; c < cols; c++) {
+    cells.push([]);
+    for (let r = 0; r < rows; r++) cells[c].push({ n: true, s: true, e: true, w: true, seen: false });
+  }
+  // recursive backtracker
+  const stack = [[0, 0]];
+  cells[0][0].seen = true;
+  while (stack.length) {
+    const [c, r] = stack[stack.length - 1];
+    const opts = [];
+    if (r > 0 && !cells[c][r - 1].seen) opts.push([c, r - 1, "n", "s"]);
+    if (r < rows - 1 && !cells[c][r + 1].seen) opts.push([c, r + 1, "s", "n"]);
+    if (c > 0 && !cells[c - 1][r].seen) opts.push([c - 1, r, "w", "e"]);
+    if (c < cols - 1 && !cells[c + 1][r].seen) opts.push([c + 1, r, "e", "w"]);
+    if (!opts.length) { stack.pop(); continue; }
+    const [nc, nr, a, b] = opts[randi(opts.length)];
+    cells[c][r][a] = false;
+    cells[nc][nr][b] = false;
+    cells[nc][nr].seen = true;
+    stack.push([nc, nr]);
+  }
+  // Knock out some walls so there are loops to escape owls through
+  for (let c = 0; c < cols; c++) for (let r = 0; r < rows; r++) {
+    if (Math.random() < 0.14 && c < cols - 1 && cells[c][r].e) { cells[c][r].e = false; cells[c + 1][r].w = false; }
+    if (Math.random() < 0.14 && r < rows - 1 && cells[c][r].s) { cells[c][r].s = false; cells[c][r + 1].n = false; }
+  }
+  return cells;
+}
+
+function nextLevel() {
+  S.level++;
+  const cols = Math.min(17, 9 + S.level * 2);
+  const rows = Math.min(11, 6 + S.level);
+  const cell = Math.floor(Math.min(900 / cols, 560 / rows));
+  const ox = Math.floor((W - cols * cell) / 2), oy = Math.floor((H - rows * cell) / 2) + 14;
+  const cells = buildMaze(cols, rows);
+
+  // Wall segments
+  const segs = [];
+  for (let c = 0; c < cols; c++) for (let r = 0; r < rows; r++) {
+    const x = ox + c * cell, y = oy + r * cell, k = cells[c][r];
+    if (k.n) segs.push([x, y, x + cell, y]);
+    if (k.w) segs.push([x, y, x, y + cell]);
+    if (r === rows - 1 && k.s) segs.push([x, y + cell, x + cell, y + cell]);
+    if (c === cols - 1 && k.e) segs.push([x + cell, y, x + cell, y + cell]);
+  }
+  // Sample points along walls (what the echo lights up)
+  const px = [], py = [];
+  for (const [x1, y1, x2, y2] of segs) {
+    const len = Math.hypot(x2 - x1, y2 - y1), n = Math.max(2, Math.round(len / SAMPLE));
+    for (let i = 0; i <= n; i++) { px.push(x1 + ((x2 - x1) * i) / n); py.push(y1 + ((y2 - y1) * i) / n); }
+  }
+
+  const dist = bfs(cells, cols, rows, 0, 0);
+  let far = [0, 0], fd = -1;
+  for (let c = 0; c < cols; c++) for (let r = 0; r < rows; r++) if (dist[c][r] > fd) { fd = dist[c][r]; far = [c, r]; }
+
+  const center = (c, r) => [ox + (c + 0.5) * cell, oy + (r + 0.5) * cell];
+  const used = new Set(["0,0", far.join(",")]);
+  const freeCell = (minDist) => {
+    for (let tries = 0; tries < 500; tries++) {
+      const c = randi(cols), r = randi(rows), key = c + "," + r;
+      if (used.has(key) || dist[c][r] < minDist) continue;
+      used.add(key);
+      return [c, r];
+    }
+    return [randi(cols), randi(rows)];
+  };
+
+  const moths = [];
+  const nMoths = 3 + S.level;
+  for (let i = 0; i < nMoths; i++) {
+    const [c, r] = freeCell(2);
+    const [x, y] = center(c, r);
+    moths.push({ x, y, hx: x, hy: y, ph: rand(0, 6), got: false, lit: 0, revealAt: -1 });
+  }
+  const owls = [];
+  const nOwls = Math.min(5, S.level - 1);
+  for (let i = 0; i < nOwls; i++) {
+    const [c, r] = freeCell(Math.max(4, fd * 0.45));
+    const [x, y] = center(c, r);
+    owls.push({ x, y, path: [], alert: 0, lit: 0, revealAt: -1, hoot: rand(4, 9) });
+  }
+  const [sx, sy] = center(0, 0);
+  const [ex, ey] = center(far[0], far[1]);
+
+  L = {
+    cols, rows, cell, ox, oy, cells, segs,
+    px: Float32Array.from(px), py: Float32Array.from(py),
+    lit: new Float32Array(px.length), revealAt: new Float64Array(px.length).fill(-1),
+    player: { x: sx, y: sy, vx: 0, vy: 0, inv: 0, flap: 0 },
+    start: [sx, sy],
+    exit: { x: ex, y: ey, lit: 0, revealAt: -1 },
+    moths, owls, pulses: [], chirpCd: 0, t: 0, got: 0, need: nMoths,
+  };
+  say(S.level === 1 ? "Press SPACE to chirp. Find the moths. (No owls here... yet.)" : `Cave ${S.level}. ${nOwls} owl${nOwls > 1 ? "s" : ""} listening.`, 3);
+}
+
+function bfs(cells, cols, rows, sc, sr) {
+  const d = Array.from({ length: cols }, () => new Array(rows).fill(Infinity));
+  d[sc][sr] = 0;
+  const q = [[sc, sr]];
+  for (let i = 0; i < q.length; i++) {
+    const [c, r] = q[i];
+    for (const [nc, nr] of neighbours(cells, cols, rows, c, r)) {
+      if (d[nc][nr] !== Infinity) continue;
+      d[nc][nr] = d[c][r] + 1;
+      q.push([nc, nr]);
+    }
+  }
+  return d;
+}
+
+function neighbours(cells, cols, rows, c, r) {
+  const k = cells[c][r], out = [];
+  if (!k.n && r > 0) out.push([c, r - 1]);
+  if (!k.s && r < rows - 1) out.push([c, r + 1]);
+  if (!k.w && c > 0) out.push([c - 1, r]);
+  if (!k.e && c < cols - 1) out.push([c + 1, r]);
+  return out;
+}
+
+function pathTo(fc, fr, tc, tr) {
+  const { cells, cols, rows } = L;
+  const prev = new Map();
+  const key = (c, r) => c * 100 + r;
+  const q = [[fc, fr]];
+  prev.set(key(fc, fr), null);
+  for (let i = 0; i < q.length; i++) {
+    const [c, r] = q[i];
+    if (c === tc && r === tr) break;
+    for (const [nc, nr] of neighbours(cells, cols, rows, c, r)) {
+      if (prev.has(key(nc, nr))) continue;
+      prev.set(key(nc, nr), [c, r]);
+      q.push([nc, nr]);
+    }
+  }
+  const path = [];
+  let cur = prev.has(key(tc, tr)) ? [tc, tr] : null;
+  while (cur && !(cur[0] === fc && cur[1] === fr)) { path.unshift(cur); cur = prev.get(key(cur[0], cur[1])); }
+  return path;
+}
+
+const cellOf = (x, y) => [
+  clamp(Math.floor((x - L.ox) / L.cell), 0, L.cols - 1),
+  clamp(Math.floor((y - L.oy) / L.cell), 0, L.rows - 1),
+];
+const cellCenter = (c, r) => [L.ox + (c + 0.5) * L.cell, L.oy + (r + 0.5) * L.cell];
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+function segHit(ax, ay, bx, by, cx, cy, dx, dy) {
+  const d = (bx - ax) * (dy - cy) - (by - ay) * (dx - cx);
+  if (d === 0) return false;
+  const u = ((cx - ax) * (dy - cy) - (cy - ay) * (dx - cx)) / d;
+  const v = ((cx - ax) * (by - ay) - (cy - ay) * (bx - ax)) / d;
+  return u > 0.0001 && u < 0.9999 && v > 0.0001 && v < 0.9999;
+}
+
+/** Can sound travel in a straight line from (ox,oy) to (tx,ty)? */
+function clear(ox, oy, tx, ty) {
+  const minX = Math.min(ox, tx) - 1, maxX = Math.max(ox, tx) + 1;
+  const minY = Math.min(oy, ty) - 1, maxY = Math.max(oy, ty) + 1;
+  for (const s of L.segs) {
+    if (Math.max(s[0], s[2]) < minX || Math.min(s[0], s[2]) > maxX) continue;
+    if (Math.max(s[1], s[3]) < minY || Math.min(s[1], s[3]) > maxY) continue;
+    if (segHit(ox, oy, tx, ty, s[0], s[1], s[2], s[3])) return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Chirp
+// ---------------------------------------------------------------------------
+function chirp() {
+  if (L.chirpCd > 0) return;
+  L.chirpCd = 0.55;
+  S.chirps++;
+  const p = L.player;
+  L.pulses.push({ x: p.x, y: p.y, t: 0 });
+  tone(3200, 5200, 0.07, 0.04);
+
+  // Schedule wall reveals for every sample point the sound can reach
+  const now = L.t;
+  for (let i = 0; i < L.px.length; i++) {
+    const dx = L.px[i] - p.x, dy = L.py[i] - p.y;
+    const d = Math.hypot(dx, dy);
+    if (d > PULSE_RANGE) continue;
+    // nudge the target 1.5px towards us so the wall it sits on doesn't block it
+    const k = d > 0 ? 1.5 / d : 0;
+    if (!clear(p.x, p.y, L.px[i] - dx * k, L.py[i] - dy * k)) continue;
+    const at = now + d / PULSE_SPEED;
+    if (L.revealAt[i] < 0 || at < L.revealAt[i]) L.revealAt[i] = at;
+  }
+  const things = [...L.moths.filter((m) => !m.got), ...L.owls, L.exit];
+  for (const e of things) {
+    const d = Math.hypot(e.x - p.x, e.y - p.y);
+    if (d > PULSE_RANGE || !clear(p.x, p.y, e.x, e.y)) continue;
+    e.revealAt = now + d / PULSE_SPEED;
+  }
+  // Owls hear you
+  for (const o of L.owls) {
+    if (Math.hypot(o.x - p.x, o.y - p.y) > Math.min(HEAR_RANGE, 280 + S.level * 35)) continue;
+    const [oc, or] = cellOf(o.x, o.y), [pc, pr] = cellOf(p.x, p.y);
+    o.path = pathTo(oc, or, pc, pr);
+    o.alert = 5;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+function onPress(k) {
+  if (k === "m" || k === "M") { muted = !muted; return; }
+  if (S.phase === "title" || S.phase === "over") { if (k === "Enter" || k === " ") newRun(); return; }
+  if (S.phase === "play" && k === " ") chirp();
+}
+
+function update(dt) {
+  S.t += dt;
+  S.msgT = Math.max(0, S.msgT - dt);
+  if (S.phase !== "play") return;
+  L.t += dt;
+  S.runTime += dt;
+  L.chirpCd = Math.max(0, L.chirpCd - dt);
+  const p = L.player;
+
+  // Movement with a little momentum
+  let mx = 0, my = 0;
+  if (down("ArrowLeft", "a", "A")) mx -= 1;
+  if (down("ArrowRight", "d", "D")) mx += 1;
+  if (down("ArrowUp", "w", "W")) my -= 1;
+  if (down("ArrowDown", "s", "S")) my += 1;
+  const ml = Math.hypot(mx, my) || 1;
+  const accel = 900, max = 150;
+  p.vx += (mx / ml) * accel * dt; p.vy += (my / ml) * accel * dt;
+  const sp = Math.hypot(p.vx, p.vy);
+  if (sp > max) { p.vx *= max / sp; p.vy *= max / sp; }
+  if (!mx) p.vx *= Math.pow(0.002, dt);
+  if (!my) p.vy *= Math.pow(0.002, dt);
+  p.x += p.vx * dt; p.y += p.vy * dt;
+  p.flap += dt * (6 + sp / 20);
+  p.inv = Math.max(0, p.inv - dt);
+
+  // Wall collision (circle vs segment) — bumping a wall makes it glow faintly
+  for (let pass = 0; pass < 2; pass++) {
+    for (const [x1, y1, x2, y2] of L.segs) {
+      const ex = x2 - x1, ey = y2 - y1;
+      const t = clamp(((p.x - x1) * ex + (p.y - y1) * ey) / (ex * ex + ey * ey), 0, 1);
+      const cx = x1 + ex * t, cy = y1 + ey * t;
+      const dx = p.x - cx, dy = p.y - cy, d = Math.hypot(dx, dy);
+      if (d < PLAYER_R && d > 0) {
+        p.x = cx + (dx / d) * PLAYER_R; p.y = cy + (dy / d) * PLAYER_R;
+        if (Math.abs(ex) > Math.abs(ey)) p.vy *= -0.2; else p.vx *= -0.2;
+      }
+    }
+  }
+
+  // Reveal + fade walls
+  const fade = dt / LIT_FADE;
+  for (let i = 0; i < L.lit.length; i++) {
+    if (L.revealAt[i] >= 0 && L.t >= L.revealAt[i]) { L.lit[i] = 1; L.revealAt[i] = -1; }
+    else if (L.lit[i] > 0) L.lit[i] = Math.max(0, L.lit[i] - fade);
+  }
+
+  // Entities revealed by echoes (with a returning blip)
+  const revealE = (e, f0, f1, vol) => {
+    if (e.revealAt >= 0 && L.t >= e.revealAt) {
+      e.lit = 1; e.revealAt = -1;
+      tone(f0, f1, 0.09, vol, "sine", (Math.hypot(e.x - p.x, e.y - p.y) / PULSE_SPEED) * 0.6);
+    } else e.lit = Math.max(0, e.lit - dt / LIT_FADE);
+  };
+  for (const m of L.moths) if (!m.got) revealE(m, 1800, 2400, 0.03);
+  for (const o of L.owls) revealE(o, 300, 220, 0.05);
+  revealE(L.exit, 600, 900, 0.035);
+
+  // Moths flutter and get eaten
+  for (const m of L.moths) {
+    if (m.got) continue;
+    m.ph += dt;
+    m.x = m.hx + Math.sin(m.ph * 1.7) * L.cell * 0.18;
+    m.y = m.hy + Math.cos(m.ph * 2.3) * L.cell * 0.14;
+    if (Math.hypot(m.x - p.x, m.y - p.y) < PLAYER_R + 10) {
+      m.got = true; L.got++; S.moths++;
+      tone(900, 1800, 0.12, 0.06, "triangle");
+      say(L.got >= L.need ? "All moths eaten. Find the way out — it's humming." : `${L.got}/${L.need} moths`, 1.8);
+    }
+  }
+
+  // Exit: once every moth is eaten it hums every couple of seconds (a free hint)
+  if (L.got >= L.need) {
+    L.exitHum = (L.exitHum || 0) - dt;
+    if (L.exitHum <= 0) {
+      L.exitHum = 2.2;
+      L.exit.lit = Math.max(L.exit.lit, 0.7);
+      tone(220, 330, 0.5, 0.03, "triangle");
+    }
+    if (Math.hypot(L.exit.x - p.x, L.exit.y - p.y) < L.cell * 0.35) {
+      tone(523, 1046, 0.4, 0.06, "triangle");
+      nextLevel();
+      return;
+    }
+  }
+
+  // Owls: wander, or hunt the last place they heard you
+  for (const o of L.owls) {
+    o.alert = Math.max(0, o.alert - dt);
+    o.hoot -= dt;
+    if (o.hoot <= 0) {
+      o.hoot = rand(6, 11);
+      const d = Math.hypot(o.x - p.x, o.y - p.y);
+      if (d < 520) tone(330, 260, 0.35, 0.05 * (1 - d / 600), "sine");
+    }
+    if (!o.path.length) {
+      const [oc, or] = cellOf(o.x, o.y);
+      o.path = pathTo(oc, or, randi(L.cols), randi(L.rows)).slice(0, 4);
+    }
+    const next = o.path[0];
+    if (next) {
+      const [tx, ty] = cellCenter(next[0], next[1]);
+      const dx = tx - o.x, dy = ty - o.y, d = Math.hypot(dx, dy);
+      const speed = o.alert > 0 ? Math.min(140, 82 + S.level * 11) : 42 + S.level * 4;
+      if (d < 3) o.path.shift();
+      else { o.x += (dx / d) * Math.min(d, speed * dt); o.y += (dy / d) * Math.min(d, speed * dt); }
+    }
+    if (p.inv <= 0 && Math.hypot(o.x - p.x, o.y - p.y) < PLAYER_R + 13) {
+      S.lives--;
+      tone(200, 60, 0.6, 0.08, "sawtooth");
+      if (S.lives <= 0) { gameOver(); return; }
+      p.x = L.start[0]; p.y = L.start[1]; p.vx = p.vy = 0; p.inv = 2.5;
+      for (const ow of L.owls) { ow.path = []; ow.alert = 0; }
+      say(`An owl got you. ${S.lives} ${S.lives === 1 ? "life" : "lives"} left. Back to the roost.`, 2.6);
+    }
+  }
+
+  for (const q of L.pulses) q.t += dt;
+  L.pulses = L.pulses.filter((q) => q.t * PULSE_SPEED < PULSE_RANGE);
+}
+
+function gameOver() {
+  S.phase = "over";
+  const score = (S.level - 1) * 1000 + S.moths * 100;
+  S.score = score;
+  if (score > best) { best = score; localStorage.setItem("echo_best", String(best)); }
+}
+
+// ---------------------------------------------------------------------------
+// Draw
+// ---------------------------------------------------------------------------
+function drawBat(x, y, flap, alpha = 1, scale = 1) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+  ctx.globalAlpha = alpha;
+  const w = Math.sin(flap) * 5;
+  ctx.fillStyle = "#cfd8ff";
+  ctx.beginPath();
+  ctx.moveTo(0, -3);
+  ctx.quadraticCurveTo(-8, -8 - w, -16, -2 - w);
+  ctx.quadraticCurveTo(-11, 0, -9, 4);
+  ctx.quadraticCurveTo(-5, 1, 0, 5);
+  ctx.quadraticCurveTo(5, 1, 9, 4);
+  ctx.quadraticCurveTo(11, 0, 16, -2 - w);
+  ctx.quadraticCurveTo(8, -8 - w, 0, -3);
+  ctx.fill();
+  ctx.fillStyle = "#0a0c14";
+  ctx.fillRect(-2, -2, 1.5, 1.5); ctx.fillRect(0.5, -2, 1.5, 1.5);
+  ctx.restore();
+}
+
+function drawPlay() {
+  ctx.fillStyle = "#020306";
+  ctx.fillRect(0, 0, W, H);
+  const p = L.player;
+
+  // Pulse rings
+  ctx.lineWidth = 1.5;
+  for (const q of L.pulses) {
+    const r = q.t * PULSE_SPEED, a = 1 - r / PULSE_RANGE;
+    ctx.strokeStyle = `rgba(120,200,255,${0.22 * a})`;
+    ctx.beginPath(); ctx.arc(q.x, q.y, r, 0, Math.PI * 2); ctx.stroke();
+  }
+
+  // Walls: lit by echoes, plus a tiny "whisker" sense right next to you
+  ctx.globalCompositeOperation = "lighter";
+  for (let i = 0; i < L.lit.length; i++) {
+    const dx = L.px[i] - p.x, dy = L.py[i] - p.y;
+    const near = Math.max(0, 1 - Math.hypot(dx, dy) / 34) * 0.55;
+    const a = Math.max(L.lit[i], near);
+    if (a < 0.02) continue;
+    ctx.fillStyle = `rgba(110,210,255,${a})`;
+    ctx.fillRect(L.px[i] - 1.6, L.py[i] - 1.6, 3.2, 3.2);
+    if (a > 0.35) {
+      ctx.fillStyle = `rgba(80,160,255,${a * 0.12})`;
+      ctx.fillRect(L.px[i] - 5, L.py[i] - 5, 10, 10);
+    }
+  }
+  ctx.globalCompositeOperation = "source-over";
+
+  // Exit
+  if (L.exit.lit > 0.02) {
+    const a = L.exit.lit, open = L.got >= L.need;
+    ctx.strokeStyle = open ? `rgba(140,255,170,${a})` : `rgba(150,150,170,${a * 0.6})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(L.exit.x, L.exit.y, L.cell * 0.28 + Math.sin(L.t * 3) * 2, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.font = "11px Georgia, serif"; ctx.textAlign = "center";
+    ctx.fillText(open ? "way out" : "sealed", L.exit.x, L.exit.y + 4);
+  }
+
+  // Moths
+  for (const m of L.moths) {
+    if (m.got || m.lit < 0.02) continue;
+    ctx.fillStyle = `rgba(255,230,140,${m.lit})`;
+    const f = Math.sin(L.t * 30 + m.ph) * 3;
+    ctx.beginPath(); ctx.ellipse(m.x - 3, m.y, 3.5, 2 + Math.abs(f) * 0.4, 0, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(m.x + 3, m.y, 3.5, 2 + Math.abs(f) * 0.4, 0, 0, 7); ctx.fill();
+  }
+
+  // Owls: revealed by echoes; eyes glow if they're close (a fair warning)
+  for (const o of L.owls) {
+    const d = Math.hypot(o.x - p.x, o.y - p.y);
+    if (o.lit > 0.02) {
+      ctx.fillStyle = `rgba(200,120,90,${o.lit * 0.9})`;
+      ctx.beginPath(); ctx.ellipse(o.x, o.y, 11, 13, 0, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(o.x - 9, o.y - 9); ctx.lineTo(o.x - 5, o.y - 16); ctx.lineTo(o.x - 2, o.y - 10); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(o.x + 9, o.y - 9); ctx.lineTo(o.x + 5, o.y - 16); ctx.lineTo(o.x + 2, o.y - 10); ctx.fill();
+    }
+    const eye = Math.max(o.lit, d < 150 ? (1 - d / 150) * 0.9 : 0);
+    if (eye > 0.02) {
+      ctx.fillStyle = o.alert > 0 ? `rgba(255,90,60,${eye})` : `rgba(255,210,80,${eye})`;
+      ctx.beginPath(); ctx.arc(o.x - 4, o.y - 3, 2.6, 0, 7); ctx.arc(o.x + 4, o.y - 3, 2.6, 0, 7); ctx.fill();
+    }
+  }
+
+  // You
+  if (!(p.inv > 0 && Math.floor(L.t * 10) % 2)) drawBat(p.x, p.y, p.flap);
+
+  // HUD
+  ctx.textAlign = "left";
+  ctx.font = "15px Georgia, serif";
+  ctx.fillStyle = "#9fb4d8";
+  ctx.fillText(`Cave ${S.level}`, 16, 26);
+  ctx.fillText(`Moths ${L.got}/${L.need}`, 110, 26);
+  for (let i = 0; i < S.lives; i++) drawBat(W - 30 - i * 34, 22, S.t * 8 + i, 0.8, 0.8);
+  // chirp cooldown
+  ctx.fillStyle = "#1a2133";
+  ctx.fillRect(250, 17, 80, 6);
+  ctx.fillStyle = L.chirpCd > 0 ? "#3b5b8a" : "#7cc8ff";
+  ctx.fillRect(250, 17, 80 * (1 - L.chirpCd / 0.55), 6);
+  ctx.fillStyle = "#5d6f92"; ctx.font = "11px Georgia, serif";
+  ctx.fillText("chirp", 336, 24);
+
+  if (S.msgT > 0) {
+    ctx.globalAlpha = Math.min(1, S.msgT);
+    ctx.textAlign = "center";
+    ctx.font = "italic 18px Georgia, serif";
+    ctx.fillStyle = "#d8e4ff";
+    ctx.fillText(S.msg, W / 2, H - 18);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawTitle() {
+  ctx.fillStyle = "#020306";
+  ctx.fillRect(0, 0, W, H);
+  // a demo chirp ring every 1.6s
+  const t = S.t % 1.6, r = t * 300;
+  ctx.strokeStyle = `rgba(120,200,255,${0.3 * (1 - t / 1.6)})`;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(W / 2, 250, r, 0, 7); ctx.stroke();
+  drawBat(W / 2, 250, S.t * 8, 1, 2.2);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#cfe0ff";
+  ctx.font = "bold 64px Georgia, serif";
+  ctx.fillText("ECHO", W / 2, 150);
+  ctx.font = "italic 18px Georgia, serif";
+  ctx.fillStyle = "#8aa0c8";
+  ctx.fillText("You are a bat. You can only see what you hear.", W / 2, 330);
+  ctx.font = "15px Georgia, serif";
+  ctx.fillStyle = "#9fb4d8";
+  const lines = [
+    "Arrows / WASD to fly.   SPACE to chirp.",
+    "Each chirp lights up the cave for a moment, then it fades back to black.",
+    "Eat every moth, then find the way out.",
+    "Owls hunt by sound. Every chirp tells them where you are.",
+    "If you see glowing eyes, stop chirping and fly.",
+  ];
+  lines.forEach((l, i) => ctx.fillText(l, W / 2, 380 + i * 26));
+  if (Math.floor(S.t * 2) % 2) { ctx.fillStyle = "#7cc8ff"; ctx.font = "18px Georgia, serif"; ctx.fillText("Press SPACE to begin", W / 2, 540); }
+  if (best) { ctx.fillStyle = "#4a5b7c"; ctx.font = "13px Georgia, serif"; ctx.fillText(`best ${best}`, W / 2, 575); }
+  ctx.fillStyle = "#3a4762"; ctx.font = "12px Georgia, serif";
+  ctx.fillText("headphones recommended · M to mute", W / 2, H - 16);
+}
+
+function drawOver() {
+  drawPlay();
+  ctx.fillStyle = "rgba(2,3,6,0.86)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ff9a7a"; ctx.font = "bold 46px Georgia, serif";
+  ctx.fillText("The owls ate well tonight", W / 2, 200);
+  ctx.fillStyle = "#cfe0ff"; ctx.font = "20px Georgia, serif";
+  ctx.fillText(`Reached cave ${S.level}   ·   ${S.moths} moths   ·   ${S.chirps} chirps`, W / 2, 260);
+  ctx.fillText(`Score ${S.score}${S.score >= best ? "   (best!)" : `   ·   best ${best}`}`, W / 2, 296);
+  if (Math.floor(S.t * 2) % 2) { ctx.fillStyle = "#7cc8ff"; ctx.font = "18px Georgia, serif"; ctx.fillText("Press SPACE to fly again", W / 2, 380); }
+}
+
+// ---------------------------------------------------------------------------
+// Loop
+// ---------------------------------------------------------------------------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.033, (now - last) / 1000);
+  last = now;
+  update(dt);
+  if (S.phase === "title") drawTitle();
+  else if (S.phase === "over") drawOver();
+  else drawPlay();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
